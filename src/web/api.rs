@@ -326,7 +326,16 @@ impl ApiService {
                 let Variant::Ref(prop_value) = prop_value else {
                     continue;
                 };
-                if let Some(target_id) = request.ids.get(prop_value) {
+                // A replaced instance comes from the serialize endpoint alone in
+                // its DOM, so every referent it holds arrives unset: the ones
+                // that point outside the replaced set have to be sent too (a
+                // Motor6D replaced with its MeshPart kept Part1 and lost Part0).
+                let target = if request.ids.contains(&instance.id()) && prop_value.is_some() {
+                    Some(prop_value)
+                } else {
+                    request.ids.get(prop_value)
+                };
+                if let Some(target_id) = target {
                     let instance_id = instance.id();
                     let update =
                         instance_updates
