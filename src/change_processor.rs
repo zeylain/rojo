@@ -2,7 +2,7 @@ use crossbeam_channel::{select, Receiver, RecvError, Sender};
 use jod_thread::JoinHandle;
 use memofs::{IoResultExt, Vfs, VfsEvent};
 use rbx_dom_weak::types::{Ref, Variant};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -169,15 +169,18 @@ impl JobThreadContext {
         // of the tree. Calculate and apply all of these changes.
         let applied_patches = match event {
             VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                self.apply_patches(self.vfs.canonicalize(&path).unwrap())
+                self.apply_patches(canonicalize_existing(&self.vfs, &path))
             }
             VfsEvent::Remove(path) => {
-                // MemoFS does not track parent removals yet, so we can canonicalize
-                // the parent path safely and then append the removed path's file name.
-                let parent = path.parent().unwrap();
-                let file_name = path.file_name().unwrap();
-                let parent_normalized = self.vfs.canonicalize(parent).unwrap();
-                self.apply_patches(parent_normalized.join(file_name))
+                // The removed path cannot be canonicalized itself, so its
+                // parent is, and the removed path's file name appended.
+                let removed = match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(file_name)) => {
+                        canonicalize_existing(&self.vfs, parent).join(file_name)
+                    }
+                    _ => path,
+                };
+                self.apply_patches(removed)
             }
             _ => {
                 log::warn!("Unhandled VFS event: {:?}", event);
@@ -294,6 +297,35 @@ impl JobThreadContext {
     }
 }
 
+/// Canonicalizes the part of `path` that still exists and appends the rest.
+///
+/// A filesystem event is handled some time after it happened, and by then its
+/// path, or any number of its parents, may be gone: a folder deleted whole, a
+/// branch switch, an editor's temporary file. The tree is keyed by canonical
+/// paths, so the nearest ancestor still on disk is canonicalized instead and
+/// the caller re-snapshots from there.
+fn canonicalize_existing(vfs: &Vfs, path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+
+    loop {
+        if let Ok(existing) = vfs.canonicalize(current) {
+            return missing
+                .iter()
+                .rev()
+                .fold(existing, |joined, name| joined.join(name));
+        }
+
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<AppliedPatchSet> {
     let metadata = tree
         .get_metadata(id)
@@ -337,6 +369,18 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
                 //
                 // We associate deleting the instigating file for an
                 // instance with deleting that instance.
+
+                // The root cannot be removed from the tree. Its path is gone
+                // for a moment whenever the project file or folder is
+                // replaced rather than written in place, and the event for
+                // the new one snapshots it again.
+                if id == tree.get_root_id() {
+                    log::warn!(
+                        "The project's root at {} is gone. Keeping the last tree until it is back.",
+                        path.display()
+                    );
+                    return None;
+                }
 
                 let mut patch_set = PatchSet::new();
                 patch_set.removed_instances.push(id);
